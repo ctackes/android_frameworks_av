@@ -27,6 +27,36 @@ static void testReader() {
     assert(past.get(1) == 0 && !past.valid && past.pos == 8);
 }
 
+// Verify the remux actually placed XLL at the intended one-based entry.
+static void testOrder(mkvparser::Segment& segment, mkvparser::MkvReader& reader,
+                      size_t count, size_t xll, int position) {
+    const auto* tracks = segment.GetTracks();
+    assert(tracks->GetTracksCount() == count);
+    const auto* cluster = segment.GetFirst();
+    const mkvparser::BlockEntry* entry = nullptr;
+    assert(!cluster->GetFirst(entry));
+    const auto number = tracks->GetTrackByIndex(xll)->GetNumber();
+    for (int i = 1; i < position; ++i) {
+        assert(entry && !entry->EOS() && entry->GetBlock()->GetTrackNumber() != number);
+        const mkvparser::BlockEntry* next = nullptr;
+        assert(!cluster->GetNext(entry, next));
+        entry = next;
+    }
+    assert(entry && !entry->EOS() && entry->GetBlock()->GetTrackNumber() == number);
+    android::coreless_dts::FirstBlocks blocks;
+    for (size_t i = 0; i < count; ++i) {
+        const auto id = tracks->GetTrackByIndex(i)->GetNumber();
+        const auto* block = blocks.find(cluster, id);
+        assert((block == nullptr) == (i == xll && position > 32));
+        const bool result = android::coreless_dts::probe(block,
+                [&](int64_t offset, uint8_t* data, size_t n) {
+                    return !reader.Read(offset, n, data);
+                });
+        assert(result == (i == xll && position <= 32));
+        assert(blocks.find(cluster, id) == block);
+    }
+}
+
 int main(int argc, char** argv) {
     testReader();
     if (argc == 1) return 0;
@@ -44,11 +74,24 @@ int main(int argc, char** argv) {
         assert(segment->LoadCluster(pos, len) >= 0);
         auto track = segment->GetTracks()->GetTrackByIndex(0);
         std::string path(argv[i]);
+        const auto name = path.substr(path.find_last_of('/') == std::string::npos
+                ? 0 : path.find_last_of('/') + 1);
+        if (name == "multi.mkv" || name == "reordered.mkv") {
+            testOrder(*segment, reader, 3, name == "multi.mkv" ? 2 : 1, 19);
+            continue;
+        }
+        if (name == "entry32.mkv" || name == "entry33.mkv") {
+            testOrder(*segment, reader, 2, 1, name == "entry32.mkv" ? 32 : 33);
+            continue;
+        }
         const bool expected = path.find("_none.mkv") != std::string::npos ||
                 path.find("control-") != std::string::npos;
-        auto test = [&](int budget, int fail, int flip) {
+        android::coreless_dts::FirstBlocks blocks;
+        const auto* block = blocks.find(segment->GetFirst(), track->GetNumber());
+        assert(block);
+        auto test = [&](int fail, int flip) {
             int calls = 0;
-            return android::coreless_dts::probe(segment->GetFirst(), track->GetNumber(), budget,
+            return android::coreless_dts::probe(block,
                     [&](int64_t offset, uint8_t* data, size_t n) {
                         assert(n <= 260 && ++calls <= 2);
                         if (calls == fail || reader.Read(offset, n, data)) return false;
@@ -56,13 +99,12 @@ int main(int argc, char** argv) {
                         return true;
                     });
         };
-        bool result = test(32, 0, -1);
+        bool result = test(0, -1);
         printf("%s XLL=%d\n", argv[i], result);
         fflush(stdout);
         assert(result == expected);
-        assert(!test(0, 0, -1));
-        assert(!test(32, 1, -1));
-        assert(!test(32, 2, -1));
+        assert(!test(1, -1));
+        assert(!test(2, -1));
         if (expected) {
             const mkvparser::BlockEntry* entry = nullptr;
             assert(segment->GetFirst()->GetFirst(entry) == 0 && entry);
@@ -100,7 +142,7 @@ int main(int argc, char** argv) {
                 volatile bool result = isLossless(copy.data(), 28, frame.len);
                 (void)result;
             }
-            for (int k = 0; k < 22; ++k) assert(!test(32, 0, k));
+            for (int k = 0; k < 22; ++k) assert(!test(0, k));
         }
     }
 }

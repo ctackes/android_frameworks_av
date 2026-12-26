@@ -1943,7 +1943,7 @@ status_t MatroskaExtractor::initTrackInfo(
 }
 
 void MatroskaExtractor::addTracks() {
-    int dtsEntryBudget = 32;  // shared across tracks, first cluster only
+    coreless_dts::FirstBlocks dtsBlocks;
     const mkvparser::Tracks *tracks = mSegment->GetTracks();
 
     AMediaFormat *meta = nullptr;
@@ -2183,8 +2183,9 @@ void MatroskaExtractor::addTracks() {
                             !(mDataSource->flags() & (DataSourceBase::kWantsPrefetching |
                                                       DataSourceBase::kIsCachingDataSource)) &&
                             track->GetContentEncodingCount() == 0 &&
-                            coreless_dts::probe(mSegment->GetFirst(), track->GetNumber(),
-                                    dtsEntryBudget, [this](int64_t pos, uint8_t* data, size_t n) {
+                            coreless_dts::probe(
+                                    dtsBlocks.find(mSegment->GetFirst(), track->GetNumber()),
+                                    [this](int64_t pos, uint8_t* data, size_t n) {
                                         return mDataSource->readAt(pos, data, n) == ssize_t(n);
                                     });
                     AMediaFormat_setString(meta, AMEDIAFORMAT_KEY_MIME,

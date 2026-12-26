@@ -86,33 +86,49 @@ inline bool isLossless(const uint8_t* data, size_t header, size_t frame) {
     return !b.get(1) && b.valid;  // no backward-compatible core
 }
 
-template<class Read>
-bool probe(const mkvparser::Cluster* cluster, long long track, int& budget, Read read) {
-    if (!cluster || cluster->EOS() || budget <= 0) return false;
-    const mkvparser::BlockEntry* entry = nullptr;
-    --budget;
-    if (cluster->GetFirst(entry) != 0) return false;
-    while (entry && !entry->EOS()) {
-        const auto* block = entry->GetBlock();
-        if (!block) return false;
-        if (block->GetTrackNumber() == track) {
-            if (block->GetFrameCount() < 1) return false;
-            const auto& f = block->GetFrame(0);
-            uint8_t data[256 + 4];
-            if (f.len < 14 || f.len > 65536 || f.pos < 0 || f.pos > INT64_MAX - f.len ||
-                !read(f.pos, data, 10) || memcmp(data, "\x64\x58\x20\x25", 4) ||
-                (data[5] & 0xe0)) return false;
-            const size_t h = 1 + ((data[5] & 31) << 3) + (data[6] >> 5);
-            return h >= 10 && h + 4 <= static_cast<size_t>(f.len) &&
-                    read(f.pos + 10, data + 10, h - 6) && isLossless(data, h, f.len);
+// Shared by all eligible tracks in addTracks(). Resume only when a track
+// hasn't been seen yet. Cluster owns the entries for the duration of lookup.
+class FirstBlocks {
+public:
+    const mkvparser::Block* find(const mkvparser::Cluster* cluster, long long track) {
+        for (size_t i = 0; i < mCount; ++i) {
+            if (mBlocks[i]->GetTrackNumber() == track) return mBlocks[i];
         }
-        if (budget <= 0) return false;
-        --budget;
-        const mkvparser::BlockEntry* next = nullptr;
-        if (cluster->GetNext(entry, next) != 0) return false;
-        entry = next;
+        while (mCount < kLimit && !mDone && cluster && !cluster->EOS()) {
+            const mkvparser::BlockEntry* entry = nullptr;
+            const auto status = mLast ? cluster->GetNext(mLast, entry) : cluster->GetFirst(entry);
+            if (status != 0 || !entry || entry->EOS() || !entry->GetBlock()) {
+                mDone = true;
+                break;
+            }
+            mLast = entry;
+            const auto* block = entry->GetBlock();
+            mBlocks[mCount++] = block;
+            if (block->GetTrackNumber() == track) return block;
+        }
+        return nullptr;
     }
-    return false;
+
+private:
+    static constexpr size_t kLimit = 32;
+    const mkvparser::Block* mBlocks[kLimit]{};
+    const mkvparser::BlockEntry* mLast = nullptr;
+    size_t mCount = 0;
+    bool mDone = false;
+};
+
+template<class Read>
+bool probe(const mkvparser::Block* block, Read read) {
+    if (!block) return false;
+    if (block->GetFrameCount() < 1) return false;
+    const auto& f = block->GetFrame(0);
+    uint8_t data[256 + 4];
+    if (f.len < 14 || f.len > 65536 || f.pos < 0 || f.pos > INT64_MAX - f.len ||
+        !read(f.pos, data, 10) || memcmp(data, "\x64\x58\x20\x25", 4) ||
+        (data[5] & 0xe0)) return false;
+    const size_t h = 1 + ((data[5] & 31) << 3) + (data[6] >> 5);
+    return h >= 10 && h + 4 <= static_cast<size_t>(f.len) &&
+            read(f.pos + 10, data + 10, h - 6) && isLossless(data, h, f.len);
 }
 
 }  // namespace android::coreless_dts
